@@ -23,12 +23,7 @@ namespace lar_content
 {
 
 VertexMonitoringAlgorithm::VertexMonitoringAlgorithm() :
-    m_visualise{true},
-    m_writeFile{false},
-    m_useSecondaries{false},
-    m_transparencyThresholdE{-1.f},
-    m_energyScaleThresholdE{1.f},
-    m_scalingFactor{1.f}
+    m_visualize{true}
 {
 }
 
@@ -36,278 +31,234 @@ VertexMonitoringAlgorithm::VertexMonitoringAlgorithm() :
 
 VertexMonitoringAlgorithm::~VertexMonitoringAlgorithm()
 {
-    if (m_writeFile)
-    {
-        try
-        {
-            PANDORA_MONITORING_API(SaveTree(this->GetPandora(), m_treename.c_str(), m_filename.c_str(), "UPDATE"));
-        }
-        catch (StatusCodeException e)
-        {
-            std::cout << "VertexMonitoringAlgorithm: Unable to write to ROOT tree" << std::endl;
-        }
-    }
 }
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
 StatusCode VertexMonitoringAlgorithm::Run()
 {
-    if (m_visualise)
+    std::cout << "New event" << std::endl;
+    if (m_visualize)
     {
-        PANDORA_MONITORING_API(SetEveDisplayParameters(
-            this->GetPandora(), true, DETECTOR_VIEW_XZ, m_transparencyThresholdE, m_energyScaleThresholdE, m_scalingFactor));
+        PANDORA_MONITORING_API(SetEveDisplayParameters(this->GetPandora(), true, DETECTOR_VIEW_XZ, -1, 1, 1));
     }
 
-    if (!m_useSecondaries)
-        this->AssessVertices();
-    else
-        this->AssessSecondaryVertices();
+    const LArTPCMap &larTPCMap(this->GetPandora().GetGeometry()->GetLArTPCMap());
+    float tpcMinX{std::numeric_limits<float>::max()}, tpcMaxX{-std::numeric_limits<float>::max()};
+    float tpcMinY{std::numeric_limits<float>::max()}, tpcMaxY{-std::numeric_limits<float>::max()};
+    float tpcMinZ{std::numeric_limits<float>::max()}, tpcMaxZ{-std::numeric_limits<float>::max()};
 
-    if (m_visualise)
+    for (const auto &[volumeId, pLArTPC] : larTPCMap)
     {
-        PANDORA_MONITORING_API(ViewEvent(this->GetPandora()));
+        const float centreX{pLArTPC->GetCenterX()}, halfWidthX{0.5f * pLArTPC->GetWidthX()};
+        const float centreY{pLArTPC->GetCenterY()}, halfWidthY{0.5f * pLArTPC->GetWidthY()};
+        const float centreZ{pLArTPC->GetCenterZ()}, halfWidthZ{0.5f * pLArTPC->GetWidthZ()};
+        tpcMinX = std::min(tpcMinX, centreX - halfWidthX);
+        tpcMaxX = std::max(tpcMaxX, centreX + halfWidthX);
+        tpcMinY = std::min(tpcMinY, centreY - halfWidthY);
+        tpcMaxY = std::max(tpcMaxY, centreY + halfWidthY);
+        tpcMinZ = std::min(tpcMinZ, centreZ - halfWidthZ);
+        tpcMaxZ = std::max(tpcMaxZ, centreZ + halfWidthZ);
     }
 
-    return STATUS_CODE_SUCCESS;
-}
-
-//------------------------------------------------------------------------------------------------------------------------------------------
-
-StatusCode VertexMonitoringAlgorithm::AssessVertices() const
-{
-#ifdef MONITORING
     const MCParticleList *pMCParticleList{nullptr};
     PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::GetCurrentList(*this, pMCParticleList));
-    const PfoList *pPfoList{nullptr};
-    PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::GetCurrentList(*this, pPfoList));
+    const VertexList *pVertexList{nullptr};
+    PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::GetList(*this, m_vertexListName, pVertexList));
+    std::cout << "Number of vertices: " << pVertexList->size() << std::endl;
+    const CaloHitList* pHitListU{nullptr}, *pHitListV{nullptr}, *pHitListW{nullptr};
+    PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::GetList(*this, "CaloHitListU", pHitListU));
+    PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::GetList(*this, "CaloHitListV", pHitListV));
+    PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::GetList(*this, "CaloHitListW", pHitListW));
 
-    LArMCParticleHelper::MCContributionMap mcToHitsMap;
-    MCParticleVector primaries;
-    LArMCParticleHelper::GetPrimaryMCParticleList(pMCParticleList, primaries);
-    const MCParticle *pTrueNeutrino{nullptr};
-    const ParticleFlowObject *pRecoNeutrino{nullptr};
-    if (!primaries.empty())
+    MCParticleList neutrinos;
+    for (const MCParticle *const pMC : *pMCParticleList)
     {
-        for (const MCParticle *primary : primaries)
+        if (!pMC->GetParentList().empty())
+            continue;
+        const int pdg{std::abs(pMC->GetParticleId())};
+        if (pdg == 12 || pdg == 14 || pdg == 16)
         {
-            const MCParticleList &parents{primary->GetParentList()};
-            if (parents.size() == 1 && LArMCParticleHelper::IsNeutrino(parents.front()))
+            const CartesianVector &vertex{pMC->GetVertex()};
+            std::cout << "Found a neutrino... ";
+            if (vertex.GetX() < tpcMinX || vertex.GetX() > tpcMaxX ||
+                vertex.GetY() < tpcMinY || vertex.GetY() > tpcMaxY ||
+                vertex.GetZ() < tpcMinZ || vertex.GetZ() > tpcMaxZ)
             {
-                pTrueNeutrino = parents.front();
-                break;
+                std::cout << "Dirt" << std::endl;
+                continue;
+            }
+            neutrinos.emplace_back(pMC);
+            std::cout << "Beam" << std::endl;
+        }
+    }
+    CaloHitList cosmicHitsU, cosmicHitsV, cosmicHitsW;
+    for (const CaloHit *const pCaloHit : *pHitListU)
+    {
+        try
+        {
+            const MCParticle *const pMC{MCParticleHelper::GetMainMCParticle(pCaloHit)};
+            const MCParticle *pRoot{pMC};
+            while (!pRoot->GetParentList().empty())
+                pRoot = pRoot->GetParentList().front();
+            if (std::find(neutrinos.begin(), neutrinos.end(), pRoot) == neutrinos.end())
+                cosmicHitsU.emplace_back(pCaloHit);
+        }
+        catch (StatusCodeException &e)
+        {
+        }
+    }
+    for (const CaloHit *const pCaloHit : *pHitListV)
+    {
+        try
+        {
+            const MCParticle *const pMC{MCParticleHelper::GetMainMCParticle(pCaloHit)};
+            const MCParticle *pRoot{pMC};
+            while (!pRoot->GetParentList().empty())
+                pRoot = pRoot->GetParentList().front();
+            if (std::find(neutrinos.begin(), neutrinos.end(), pRoot) == neutrinos.end())
+                cosmicHitsV.emplace_back(pCaloHit);
+        }
+        catch (StatusCodeException &e)
+        {
+        }
+    }
+    for (const CaloHit *const pCaloHit : *pHitListW)
+    {
+        try
+        {
+            const MCParticle *const pMC{MCParticleHelper::GetMainMCParticle(pCaloHit)};
+            const MCParticle *pRoot{pMC};
+            while (!pRoot->GetParentList().empty())
+                pRoot = pRoot->GetParentList().front();
+            if (std::find(neutrinos.begin(), neutrinos.end(), pRoot) == neutrinos.end())
+                cosmicHitsW.emplace_back(pCaloHit);
+        }
+        catch (StatusCodeException &e)
+        {
+        }
+    }
+    for (const MCParticle *const pNu : neutrinos)
+    {
+        const LArTransformationPlugin *pTransform{this->GetPandora().GetPlugins()->GetLArTransformationPlugin()};
+        const CartesianVector &trueVertex{pNu->GetVertex()};
+        const CartesianVector tu(trueVertex.GetX(), 0.f, static_cast<float>(pTransform->YZtoU(trueVertex.GetY(), trueVertex.GetZ())));
+        const CartesianVector tv(trueVertex.GetX(), 0.f, static_cast<float>(pTransform->YZtoV(trueVertex.GetY(), trueVertex.GetZ())));
+        const CartesianVector tw(trueVertex.GetX(), 0.f, static_cast<float>(pTransform->YZtoW(trueVertex.GetY(), trueVertex.GetZ())));
+
+        CaloHitList nuHitsU, nuHitsV, nuHitsW;
+        for (const CaloHit *const pCaloHit : *pHitListU)
+        {
+            try
+            {
+                const MCParticle *const pMC{MCParticleHelper::GetMainMCParticle(pCaloHit)};
+                const MCParticle *pRoot{pMC};
+                while (!pRoot->GetParentList().empty())
+                    pRoot = pRoot->GetParentList().front();
+                if (pNu == pRoot)
+                    nuHitsU.emplace_back(pCaloHit);
+            }
+            catch (StatusCodeException &e)
+            {
             }
         }
-    }
-
-    for (const ParticleFlowObject *pPfo : *pPfoList)
-    {
-        if (LArPfoHelper::IsNeutrino(pPfo))
+        for (const CaloHit *const pCaloHit : *pHitListV)
         {
-            pRecoNeutrino = pPfo;
-            break;
-        }
-    }
-
-    MCParticleList primariesList(primaries.begin(), primaries.end());
-    const InteractionDescriptor descriptor{LArInteractionTypeHelper::GetInteractionDescriptor(primariesList)};
-
-    if (pRecoNeutrino && pTrueNeutrino)
-    {
-        const LArTransformationPlugin *transform{this->GetPandora().GetPlugins()->GetLArTransformationPlugin()};
-        const CartesianVector &trueVertex{pTrueNeutrino->GetVertex()};
-        const CartesianVector &recoVertex{LArPfoHelper::GetVertex(pRecoNeutrino)->GetPosition()};
-        if (m_visualise)
-        {
-            const CartesianVector tu(trueVertex.GetX(), 0.f, static_cast<float>(transform->YZtoU(trueVertex.GetY(), trueVertex.GetZ())));
-            const CartesianVector tv(trueVertex.GetX(), 0.f, static_cast<float>(transform->YZtoV(trueVertex.GetY(), trueVertex.GetZ())));
-            const CartesianVector tw(trueVertex.GetX(), 0.f, static_cast<float>(transform->YZtoW(trueVertex.GetY(), trueVertex.GetZ())));
-
-            const CartesianVector ru(recoVertex.GetX(), 0.f, static_cast<float>(transform->YZtoU(recoVertex.GetY(), recoVertex.GetZ())));
-            const CartesianVector rv(recoVertex.GetX(), 0.f, static_cast<float>(transform->YZtoV(recoVertex.GetY(), recoVertex.GetZ())));
-            const CartesianVector rw(recoVertex.GetX(), 0.f, static_cast<float>(transform->YZtoW(recoVertex.GetY(), recoVertex.GetZ())));
-
-            const float du{(ru - tu).GetMagnitude()};
-            const float dv{(rv - tv).GetMagnitude()};
-            const float dw{(rw - tw).GetMagnitude()};
-
-            std::cout << "delta(u, v, w): (" << du << ", " << dv << "," << dw << ")" << std::endl;
-
-            PANDORA_MONITORING_API(AddMarkerToVisualization(this->GetPandora(), &tu, "U true vertex", BLUE, 2));
-            PANDORA_MONITORING_API(AddMarkerToVisualization(this->GetPandora(), &tv, "V true vertex", BLUE, 2));
-            PANDORA_MONITORING_API(AddMarkerToVisualization(this->GetPandora(), &tw, "W true vertex", BLUE, 2));
-            PANDORA_MONITORING_API(AddMarkerToVisualization(this->GetPandora(), &ru, "U reco vertex", RED, 2));
-            PANDORA_MONITORING_API(AddMarkerToVisualization(this->GetPandora(), &rv, "V reco vertex", RED, 2));
-            PANDORA_MONITORING_API(AddMarkerToVisualization(this->GetPandora(), &rw, "W reco vertex", RED, 2));
-        }
-
-        if (m_writeFile && LArVertexHelper::IsInFiducialVolume(this->GetPandora(), trueVertex, "dune_fd_hd"))
-        {
-            const CartesianVector delta{recoVertex - trueVertex};
-            const float dx{delta.GetX()}, dy{delta.GetY()}, dz{delta.GetZ()}, dr{delta.GetMagnitude()};
-            const float trueNuEnergy{pTrueNeutrino->GetEnergy()};
-            const int success{1};
-            const int isCC{descriptor.IsCC()};
-            const int isQE{descriptor.IsQE()};
-            const int isRes{descriptor.IsResonant()};
-            const int isDIS{descriptor.IsDIS()};
-            const int isCoh{descriptor.IsCoherent()};
-            const int isOther{!(isCC || isQE || isRes || isDIS)};
-            const int isMu{descriptor.IsMuonNeutrino()};
-            const int isElectron{descriptor.IsElectronNeutrino()};
-            const int nPiZero{static_cast<int>(descriptor.GetNumPiZero())};
-            const int nPiPlus{static_cast<int>(descriptor.GetNumPiPlus())};
-            const int nPiMinus{static_cast<int>(descriptor.GetNumPiMinus())};
-            const int nPhotons{static_cast<int>(descriptor.GetNumPhotons())};
-            const int nProtons{static_cast<int>(descriptor.GetNumProtons())};
-            PANDORA_MONITORING_API(SetTreeVariable(this->GetPandora(), m_treename.c_str(), "success", success));
-            PANDORA_MONITORING_API(SetTreeVariable(this->GetPandora(), m_treename.c_str(), "trueNuEnergy", trueNuEnergy));
-            PANDORA_MONITORING_API(SetTreeVariable(this->GetPandora(), m_treename.c_str(), "isCC", isCC));
-            PANDORA_MONITORING_API(SetTreeVariable(this->GetPandora(), m_treename.c_str(), "isQE", isQE));
-            PANDORA_MONITORING_API(SetTreeVariable(this->GetPandora(), m_treename.c_str(), "isRes", isRes));
-            PANDORA_MONITORING_API(SetTreeVariable(this->GetPandora(), m_treename.c_str(), "isDIS", isDIS));
-            PANDORA_MONITORING_API(SetTreeVariable(this->GetPandora(), m_treename.c_str(), "isCoh", isCoh));
-            PANDORA_MONITORING_API(SetTreeVariable(this->GetPandora(), m_treename.c_str(), "isOther", isOther));
-            PANDORA_MONITORING_API(SetTreeVariable(this->GetPandora(), m_treename.c_str(), "isMu", isMu));
-            PANDORA_MONITORING_API(SetTreeVariable(this->GetPandora(), m_treename.c_str(), "isElectron", isElectron));
-            PANDORA_MONITORING_API(SetTreeVariable(this->GetPandora(), m_treename.c_str(), "nPiZero", nPiZero));
-            PANDORA_MONITORING_API(SetTreeVariable(this->GetPandora(), m_treename.c_str(), "nPiPlus", nPiPlus));
-            PANDORA_MONITORING_API(SetTreeVariable(this->GetPandora(), m_treename.c_str(), "nPiMinus", nPiMinus));
-            PANDORA_MONITORING_API(SetTreeVariable(this->GetPandora(), m_treename.c_str(), "nPhotons", nPhotons));
-            PANDORA_MONITORING_API(SetTreeVariable(this->GetPandora(), m_treename.c_str(), "nProtons", nProtons));
-            PANDORA_MONITORING_API(SetTreeVariable(this->GetPandora(), m_treename.c_str(), "dx", dx));
-            PANDORA_MONITORING_API(SetTreeVariable(this->GetPandora(), m_treename.c_str(), "dy", dy));
-            PANDORA_MONITORING_API(SetTreeVariable(this->GetPandora(), m_treename.c_str(), "dz", dz));
-            PANDORA_MONITORING_API(SetTreeVariable(this->GetPandora(), m_treename.c_str(), "dr", dr));
-            PANDORA_MONITORING_API(FillTree(this->GetPandora(), m_treename.c_str()));
-        }
-    }
-    else if (pTrueNeutrino)
-    {
-        const CartesianVector &trueVertex{pTrueNeutrino->GetVertex()};
-
-        if (m_writeFile && LArVertexHelper::IsInFiducialVolume(this->GetPandora(), trueVertex, "dune_fd_hd"))
-        {
-            const int success{0};
-            const float dx{-999.f}, dy{-999.f}, dz{-999.f}, dr{-999.f};
-            const float trueNuEnergy{pTrueNeutrino->GetEnergy()};
-            const int isCC{descriptor.IsCC()};
-            const int isQE{descriptor.IsQE()};
-            const int isRes{descriptor.IsResonant()};
-            const int isDIS{descriptor.IsDIS()};
-            const int isCoh{descriptor.IsCoherent()};
-            const int isOther{!(isCC || isQE || isRes || isDIS)};
-            const int isMu{descriptor.IsMuonNeutrino()};
-            const int isElectron{descriptor.IsElectronNeutrino()};
-            const int nPiZero{static_cast<int>(descriptor.GetNumPiZero())};
-            const int nPiPlus{static_cast<int>(descriptor.GetNumPiPlus())};
-            const int nPiMinus{static_cast<int>(descriptor.GetNumPiMinus())};
-            const int nPhotons{static_cast<int>(descriptor.GetNumPhotons())};
-            const int nProtons{static_cast<int>(descriptor.GetNumProtons())};
-            PANDORA_MONITORING_API(SetTreeVariable(this->GetPandora(), m_treename.c_str(), "success", success));
-            PANDORA_MONITORING_API(SetTreeVariable(this->GetPandora(), m_treename.c_str(), "trueNuEnergy", trueNuEnergy));
-            PANDORA_MONITORING_API(SetTreeVariable(this->GetPandora(), m_treename.c_str(), "isCC", isCC));
-            PANDORA_MONITORING_API(SetTreeVariable(this->GetPandora(), m_treename.c_str(), "isQE", isQE));
-            PANDORA_MONITORING_API(SetTreeVariable(this->GetPandora(), m_treename.c_str(), "isRes", isRes));
-            PANDORA_MONITORING_API(SetTreeVariable(this->GetPandora(), m_treename.c_str(), "isDIS", isDIS));
-            PANDORA_MONITORING_API(SetTreeVariable(this->GetPandora(), m_treename.c_str(), "isCoh", isCoh));
-            PANDORA_MONITORING_API(SetTreeVariable(this->GetPandora(), m_treename.c_str(), "isOther", isOther));
-            PANDORA_MONITORING_API(SetTreeVariable(this->GetPandora(), m_treename.c_str(), "isMu", isMu));
-            PANDORA_MONITORING_API(SetTreeVariable(this->GetPandora(), m_treename.c_str(), "isElectron", isElectron));
-            PANDORA_MONITORING_API(SetTreeVariable(this->GetPandora(), m_treename.c_str(), "nPiZero", nPiZero));
-            PANDORA_MONITORING_API(SetTreeVariable(this->GetPandora(), m_treename.c_str(), "nPiPlus", nPiPlus));
-            PANDORA_MONITORING_API(SetTreeVariable(this->GetPandora(), m_treename.c_str(), "nPiMinus", nPiMinus));
-            PANDORA_MONITORING_API(SetTreeVariable(this->GetPandora(), m_treename.c_str(), "nPhotons", nPhotons));
-            PANDORA_MONITORING_API(SetTreeVariable(this->GetPandora(), m_treename.c_str(), "nProtons", nProtons));
-            PANDORA_MONITORING_API(SetTreeVariable(this->GetPandora(), m_treename.c_str(), "dx", dx));
-            PANDORA_MONITORING_API(SetTreeVariable(this->GetPandora(), m_treename.c_str(), "dy", dy));
-            PANDORA_MONITORING_API(SetTreeVariable(this->GetPandora(), m_treename.c_str(), "dz", dz));
-            PANDORA_MONITORING_API(SetTreeVariable(this->GetPandora(), m_treename.c_str(), "dr", dr));
-            PANDORA_MONITORING_API(FillTree(this->GetPandora(), m_treename.c_str()));
-        }
-    }
-#endif
-
-    return STATUS_CODE_SUCCESS;
-}
-
-//------------------------------------------------------------------------------------------------------------------------------------------
-
-StatusCode VertexMonitoringAlgorithm::AssessSecondaryVertices() const
-{
-#ifdef MONITORING
-    const CaloHitList *pCaloHitList2D{nullptr};
-    PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::GetList(*this, "CaloHitList2D", pCaloHitList2D));
-    LArEventTopology eventTopology(*pCaloHitList2D);
-    eventTopology.ConstructVisibleHierarchy();
-    //eventTopology.PruneHierarchy();
-    CartesianPointVector trueVertices;
-    eventTopology.GetVertices(trueVertices);
-    if (trueVertices.empty())
-        return STATUS_CODE_SUCCESS;
-
-    const VertexList *pRecoVertexList{nullptr};
-    PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, PandoraContentApi::GetList(*this, m_secVertexListName, pRecoVertexList));
-    CartesianPointVector recoVertices;
-    for (const Vertex *const pVertex : *pRecoVertexList)
-        recoVertices.emplace_back(pVertex->GetPosition());
-
-    std::vector<std::pair<CartesianVector, CartesianVector>> matches;
-    for (const CartesianVector &recoVertex : recoVertices)
-    {
-        float best{std::numeric_limits<float>::max()};
-        matches.emplace_back(std::make_pair(recoVertex, trueVertices.front()));
-        for (const CartesianVector &trueVertex : trueVertices)
-        {
-            const float current{(recoVertex - trueVertex).GetMagnitudeSquared()};
-            if (current < best)
+            try
             {
-                best = current;
-                matches.back().second = trueVertex;
+                const MCParticle *const pMC{MCParticleHelper::GetMainMCParticle(pCaloHit)};
+                const MCParticle *pRoot{pMC};
+                while (!pRoot->GetParentList().empty())
+                    pRoot = pRoot->GetParentList().front();
+                if (pNu == pRoot)
+                    nuHitsV.emplace_back(pCaloHit);
+            }
+            catch (StatusCodeException &e)
+            {
             }
         }
-
-        if (m_writeFile)
+        for (const CaloHit *const pCaloHit : *pHitListW)
         {
-            const CartesianVector delta{recoVertex - matches.back().second};
-            const float dx{delta.GetX()}, dy{delta.GetY()}, dz{delta.GetZ()}, dr{delta.GetMagnitude()};
-            PANDORA_MONITORING_API(SetTreeVariable(this->GetPandora(), m_treename.c_str(), "dx", dx));
-            PANDORA_MONITORING_API(SetTreeVariable(this->GetPandora(), m_treename.c_str(), "dy", dy));
-            PANDORA_MONITORING_API(SetTreeVariable(this->GetPandora(), m_treename.c_str(), "dz", dz));
-            PANDORA_MONITORING_API(SetTreeVariable(this->GetPandora(), m_treename.c_str(), "dr", dr));
-            PANDORA_MONITORING_API(FillTree(this->GetPandora(), m_treename.c_str()));
+            try
+            {
+                const MCParticle *const pMC{MCParticleHelper::GetMainMCParticle(pCaloHit)};
+                const MCParticle *pRoot{pMC};
+                while (!pRoot->GetParentList().empty())
+                    pRoot = pRoot->GetParentList().front();
+                if (pNu == pRoot)
+                    nuHitsW.emplace_back(pCaloHit);
+            }
+            catch (StatusCodeException &e)
+            {
+            }
         }
+        std::cout << "Found a neutrino with:" << std::endl;
+        std::cout << "   PDG: " << pNu->GetParticleId() << " E: " << pNu->GetEnergy() << std::endl;
+        std::cout << "   Vtx: (" << trueVertex.GetX() << "," << trueVertex.GetY() << "," << trueVertex.GetZ() << ")" << std::endl;
+        std::cout << "   (" << nuHitsU.size() << "," << nuHitsV.size() << "," << nuHitsW.size() << ") hits" << std::endl;
 
-        if (m_visualise)
+        if (m_visualize)
         {
-            std::cout << "(" << matches.back().first.GetX() << "," << matches.back().first.GetY() << "," << matches.back().first.GetZ() << ")"
-                      << " == " << matches.back().second.GetX() << "," << matches.back().second.GetY() << ","
-                      << matches.back().second.GetZ() << std::endl;
-            const LArTransformationPlugin *transform{this->GetPandora().GetPlugins()->GetLArTransformationPlugin()};
-            const CartesianVector ur(matches.back().first.GetX(), 0.f,
-                static_cast<float>(transform->YZtoU(matches.back().first.GetY(), matches.back().first.GetZ())));
-            const CartesianVector vr(matches.back().first.GetX(), 0.f,
-                static_cast<float>(transform->YZtoV(matches.back().first.GetY(), matches.back().first.GetZ())));
-            const CartesianVector wr(matches.back().first.GetX(), 0.f,
-                static_cast<float>(transform->YZtoW(matches.back().second.GetY(), matches.back().first.GetZ())));
-            const CartesianVector ut(matches.back().second.GetX(), 0.f,
-                static_cast<float>(transform->YZtoU(matches.back().second.GetY(), matches.back().second.GetZ())));
-            const CartesianVector vt(matches.back().second.GetX(), 0.f,
-                static_cast<float>(transform->YZtoV(matches.back().second.GetY(), matches.back().second.GetZ())));
-            const CartesianVector wt(matches.back().second.GetX(), 0.f,
-                static_cast<float>(transform->YZtoW(matches.back().second.GetY(), matches.back().second.GetZ())));
+            Color color{RED};
+            if (m_vertexListName.find("Pass") != std::string::npos)
+                color = GREEN;
+            CartesianPointVector recoVerticesU, recoVerticesV, recoVerticesW;
+            for (const Vertex *const pVertex : *pVertexList)
+            {
+                // Don't use the loop if we're back in the master instance
+                if (m_vertexListName == "RecreatedVertices")
+                    continue;
+                const CartesianVector &recoVertex{pVertex->GetPosition()};
+                recoVerticesU.emplace_back(CartesianVector(recoVertex.GetX(), 0.f, static_cast<float>(pTransform->YZtoU(recoVertex.GetY(), recoVertex.GetZ()))));
+                recoVerticesV.emplace_back(CartesianVector(recoVertex.GetX(), 0.f, static_cast<float>(pTransform->YZtoV(recoVertex.GetY(), recoVertex.GetZ()))));
+                recoVerticesW.emplace_back(CartesianVector(recoVertex.GetX(), 0.f, static_cast<float>(pTransform->YZtoW(recoVertex.GetY(), recoVertex.GetZ()))));
+            }
 
-            PANDORA_MONITORING_API(SetEveDisplayParameters(this->GetPandora(), true, DETECTOR_VIEW_XZ, -1.f, 1.f, 1.f));
-            PANDORA_MONITORING_API(AddMarkerToVisualization(this->GetPandora(), &ur, "Ur", RED, 1));
-            PANDORA_MONITORING_API(AddMarkerToVisualization(this->GetPandora(), &vr, "Vr", RED, 1));
-            PANDORA_MONITORING_API(AddMarkerToVisualization(this->GetPandora(), &wr, "Wr", RED, 1));
-            PANDORA_MONITORING_API(AddMarkerToVisualization(this->GetPandora(), &ut, "Ut", BLUE, 1));
-            PANDORA_MONITORING_API(AddMarkerToVisualization(this->GetPandora(), &vt, "Vt", BLUE, 1));
-            PANDORA_MONITORING_API(AddMarkerToVisualization(this->GetPandora(), &wt, "Wt", BLUE, 1));
+            PANDORA_MONITORING_API(VisualizeCaloHits(this->GetPandora(), &nuHitsU, "nu_hits_u", BLACK));
+            PANDORA_MONITORING_API(VisualizeCaloHits(this->GetPandora(), &cosmicHitsU, "cosmic_hits_u", GRAY));
+            PANDORA_MONITORING_API(AddMarkerToVisualization(this->GetPandora(), &tu, "tvx_u", BLUE, 2));
+            if (!recoVerticesU.empty())
+            {
+                int i{0};
+                for (const CartesianVector &r : recoVerticesU)
+                {
+                    PANDORA_MONITORING_API(AddMarkerToVisualization(this->GetPandora(), &r, std::to_string(i) + ": rvx_u", color, 2));
+                    ++i;
+                }
+            }
+            PANDORA_MONITORING_API(ViewEvent(this->GetPandora()));
+
+            PANDORA_MONITORING_API(VisualizeCaloHits(this->GetPandora(), &nuHitsV, "nu_hits_v", BLACK));
+            PANDORA_MONITORING_API(VisualizeCaloHits(this->GetPandora(), &cosmicHitsV, "cosmic_hits_v", GRAY));
+            PANDORA_MONITORING_API(AddMarkerToVisualization(this->GetPandora(), &tv, "tvx_v", BLUE, 2));
+            if (!recoVerticesV.empty())
+            {
+                int i{0};
+                for (const CartesianVector &r : recoVerticesV)
+                {
+                    PANDORA_MONITORING_API(AddMarkerToVisualization(this->GetPandora(), &r, std::to_string(i) + ": rvx_v", color, 2));
+                    ++i;
+                }
+            }
+
+            PANDORA_MONITORING_API(ViewEvent(this->GetPandora()));
+
+            PANDORA_MONITORING_API(VisualizeCaloHits(this->GetPandora(), &nuHitsW, "nu_hits_w", BLACK));
+            PANDORA_MONITORING_API(VisualizeCaloHits(this->GetPandora(), &cosmicHitsW, "cosmic_hits_w", GRAY));
+            PANDORA_MONITORING_API(AddMarkerToVisualization(this->GetPandora(), &tw, "tvx_w", BLUE, 2));
+            if (!recoVerticesW.empty())
+            {
+                int i{0};
+                for (const CartesianVector &r : recoVerticesW)
+                {
+                    PANDORA_MONITORING_API(AddMarkerToVisualization(this->GetPandora(), &r, std::to_string(i) + ": rvx_w", color, 2));
+                    ++i;
+                }
+            }
+
             PANDORA_MONITORING_API(ViewEvent(this->GetPandora()));
         }
     }
-#endif
 
     return STATUS_CODE_SUCCESS;
 }
@@ -316,25 +267,8 @@ StatusCode VertexMonitoringAlgorithm::AssessSecondaryVertices() const
 
 StatusCode VertexMonitoringAlgorithm::ReadSettings(const TiXmlHandle xmlHandle)
 {
-    PANDORA_RETURN_RESULT_IF_AND_IF(STATUS_CODE_SUCCESS, STATUS_CODE_NOT_FOUND, !=, XmlHelper::ReadValue(xmlHandle, "Visualize", m_visualise));
-    PANDORA_RETURN_RESULT_IF_AND_IF(STATUS_CODE_SUCCESS, STATUS_CODE_NOT_FOUND, !=, XmlHelper::ReadValue(xmlHandle, "WriteFile", m_writeFile));
-    PANDORA_RETURN_RESULT_IF_AND_IF(STATUS_CODE_SUCCESS, STATUS_CODE_NOT_FOUND, !=, XmlHelper::ReadValue(xmlHandle, "UseSecondaries", m_useSecondaries));
-
-    if (m_writeFile)
-    {
-        PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, XmlHelper::ReadValue(xmlHandle, "Filename", m_filename));
-        PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, XmlHelper::ReadValue(xmlHandle, "Treename", m_treename));
-    }
-    if (m_useSecondaries)
-    {
-        PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, XmlHelper::ReadValue(xmlHandle, "SecondaryVertexListName", m_secVertexListName));
-    }
-
-    PANDORA_RETURN_RESULT_IF_AND_IF(
-        STATUS_CODE_SUCCESS, STATUS_CODE_NOT_FOUND, !=, XmlHelper::ReadValue(xmlHandle, "TransparencyThresholdE", m_transparencyThresholdE));
-    PANDORA_RETURN_RESULT_IF_AND_IF(
-        STATUS_CODE_SUCCESS, STATUS_CODE_NOT_FOUND, !=, XmlHelper::ReadValue(xmlHandle, "EnergyScaleThresholdE", m_energyScaleThresholdE));
-    PANDORA_RETURN_RESULT_IF_AND_IF(STATUS_CODE_SUCCESS, STATUS_CODE_NOT_FOUND, !=, XmlHelper::ReadValue(xmlHandle, "ScalingFactor", m_scalingFactor));
+    PANDORA_RETURN_RESULT_IF_AND_IF(STATUS_CODE_SUCCESS, STATUS_CODE_NOT_FOUND, !=, XmlHelper::ReadValue(xmlHandle, "Visualize", m_visualize));
+    PANDORA_RETURN_RESULT_IF(STATUS_CODE_SUCCESS, !=, XmlHelper::ReadValue(xmlHandle, "VertexListName", m_vertexListName));
 
     return STATUS_CODE_SUCCESS;
 }
