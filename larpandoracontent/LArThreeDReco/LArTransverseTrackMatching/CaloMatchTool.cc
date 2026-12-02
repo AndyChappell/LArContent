@@ -35,7 +35,10 @@ CaloMatchTool::CaloMatchTool() :
 
 bool CaloMatchTool::Run(ThreeViewTransverseTracksAlgorithm *const pAlgorithm, TensorType &overlapTensor)
 {
+    if (false)
+    {
     PANDORA_MONITORING_API(SetEveDisplayParameters(this->GetPandora(), true, DETECTOR_VIEW_XZ, -1, 1, 1));
+    }
 
     if (PandoraContentApi::GetSettings(*pAlgorithm)->ShouldDisplayAlgorithmInfo())
         std::cout << "----> Running Algorithm Tool: " << this->GetInstanceName() << ", " << this->GetType() << std::endl;
@@ -45,23 +48,33 @@ bool CaloMatchTool::Run(ThreeViewTransverseTracksAlgorithm *const pAlgorithm, Te
     if (!m_planeContextObject)
         return false;
 
+    ProtoParticleVector protoParticleVector;
+    ClusterSet examinedClusters, usedClusters;
+
     ClusterVector keyClusters;
     overlapTensor.GetSortedKeyClusters(keyClusters);
 
     for (const Cluster *const pKeyCluster : keyClusters)
     {
-        if (!pKeyCluster->IsAvailable())
+        if (!pKeyCluster->IsAvailable() || examinedClusters.count(pKeyCluster))
             continue;
 
         unsigned int nU(0), nV(0), nW(0);
         TensorType::ElementList elementList;
         overlapTensor.GetConnectedElements(pKeyCluster, true, elementList, nU, nV, nW);
 
-        for (const auto &element : elementList)
+        IteratorList goodMatches;
+        // Identify calorimetrically consistent tensor elements
+        for (auto iter = elementList.cbegin(); iter != elementList.cend(); ++iter)
         {
-            const Cluster *const pClusterU(element.GetClusterU());
-            const Cluster *const pClusterV(element.GetClusterV());
-            const Cluster *const pClusterW(element.GetClusterW());
+            const Cluster *const pClusterU(iter->GetClusterU());
+            const Cluster *const pClusterV(iter->GetClusterV());
+            const Cluster *const pClusterW(iter->GetClusterW());
+
+            examinedClusters.insert(pClusterU);
+
+            if (usedClusters.count(pClusterU) || usedClusters.count(pClusterV) || usedClusters.count(pClusterW))
+                continue;
 
             Trajectory trajectory;
             if (!this->Construct3DTrajectoryTemplates(pClusterU, pClusterV, pClusterW, trajectory))
@@ -71,18 +84,69 @@ bool CaloMatchTool::Run(ThreeViewTransverseTracksAlgorithm *const pAlgorithm, Te
             if (!this->CompareChargeProfiles(trajectory, caloResult))
                 continue;
 
-            std::cout << "Calo comparison: " << "nBins=" << caloResult.m_nBins << " rUV=" << caloResult.m_uv.m_correlation << " pUV="
-                << caloResult.m_uv.m_pValue << " rUW=" << caloResult.m_uw.m_correlation << " pUW=" << caloResult.m_uw.m_pValue << " rVW="
-                << caloResult.m_vw.m_correlation << " pVW=" << caloResult.m_vw.m_pValue << " goodMatch=" << caloResult.m_isGoodMatch << std::endl;
+            /*std::cout << "Match: " << pClusterU->GetNCaloHits() << " U, " << pClusterV->GetNCaloHits() << " V, " << pClusterW->GetNCaloHits() << " W, "
+                << caloResult.m_nBins << " bins, "
+                << caloResult.m_uv.m_correlation << " UV correlation, "
+                << caloResult.m_uw.m_correlation << " UW correlation, "
+                << caloResult.m_vw.m_correlation << " VW correlation, "
+                << caloResult.m_uv.m_pValue << " UV p-value, "
+                << caloResult.m_uw.m_pValue << " UW p-value, "
+                << caloResult.m_vw.m_pValue << " VW p-value, "
+                << (caloResult.m_isGoodMatch ? "good match" : "bad match") << std::endl;*/
+
+            if (!caloResult.m_isGoodMatch)
+                continue;
+
+            goodMatches.push_back(iter);
+
+            if(false)
+            {
+                const ClusterList clustersU({pClusterU}), clustersV({pClusterV}), clustersW({pClusterW});
+                PANDORA_MONITORING_API(VisualizeClusters(this->GetPandora(), &clustersU, "U Hits", RED));
+                PANDORA_MONITORING_API(VisualizeClusters(this->GetPandora(), &clustersV, "V Hits", GREEN));
+                PANDORA_MONITORING_API(VisualizeClusters(this->GetPandora(), &clustersW, "W Hits", BLUE));
+                PANDORA_MONITORING_API(ViewEvent(this->GetPandora()));
+            }
+        }
+
+        // Identify calorimetrically unambiguous matches
+        for (const auto &iter : goodMatches)
+        {
+            const Cluster *const pClusterU(iter->GetClusterU());
+            const Cluster *const pClusterV(iter->GetClusterV());
+            const Cluster *const pClusterW(iter->GetClusterW());
+
+            bool ambiguous(false);
+
+            for (const auto &other : goodMatches)
+            {
+                if (iter == other)
+                    continue;
+
+                if ((pClusterU == other->GetClusterU()) || (pClusterV == other->GetClusterV()) || (pClusterW == other->GetClusterW()))
+                {
+                    ambiguous = true;
+                    break;
+                }
+            }
+
+            if (ambiguous)
+                continue;
+
+            ProtoParticle protoParticle;
+            protoParticle.m_clusterList.push_back(pClusterU);
+            protoParticle.m_clusterList.push_back(pClusterV);
+            protoParticle.m_clusterList.push_back(pClusterW);
+            protoParticleVector.push_back(protoParticle);
+
+            usedClusters.insert(pClusterU);
+            usedClusters.insert(pClusterV);
+            usedClusters.insert(pClusterW);
+            //std::cout << "Matched clusters" << std::endl;
         }
     }
 
-    return false; // Placeholder
-    //ProtoParticleVector protoParticleVector;
-    //this->FindLongTracks(overlapTensor, protoParticleVector);
-
-    //const bool particlesMade(pAlgorithm->CreateThreeDParticles(protoParticleVector));
-    //return particlesMade;
+    return pAlgorithm->CreateThreeDParticles(protoParticleVector);
 }
 
 //------------------------------------------------------------------------------------------------------------------------------------------
@@ -99,6 +163,9 @@ bool CaloMatchTool::Construct3DTrajectoryTemplates(const pandora::Cluster *const
         return false;
     
     this->Estimate3DTrajectory(refHitsU, refHitsV, refHitsW, refPositions3D);
+    if (refPositions3D.size() < 2)
+        return false;
+
     CartesianPointVector trajectoryTemplate;
     const unsigned int nKeyPoints = 10;
     this->SparsifyTrajectory(refPositions3D, nKeyPoints, trajectoryTemplate, refHitsW);
@@ -106,16 +173,18 @@ bool CaloMatchTool::Construct3DTrajectoryTemplates(const pandora::Cluster *const
     if (trajectoryTemplate.size() < 2)
         return false;
 
-    const float binSize = 2.f;
+    const float binSize = 1.f;
     this->ProjectTrajectory(trajectoryTemplate, refHitsW, binSize, trajectory);
     this->ProjectTrajectory(trajectoryTemplate, refHitsU, binSize, trajectory);
     this->ProjectTrajectory(trajectoryTemplate, refHitsV, binSize, trajectory);
 
+    if(false)
+    {
     PANDORA_MONITORING_API(VisualizeCaloHits(this->GetPandora(), &refHitsU, "U Hits", RED));
     PANDORA_MONITORING_API(VisualizeCaloHits(this->GetPandora(), &refHitsV, "V Hits", GREEN));
     PANDORA_MONITORING_API(VisualizeCaloHits(this->GetPandora(), &refHitsW, "W Hits", BLUE));
     PANDORA_MONITORING_API(ViewEvent(this->GetPandora()));
-
+    }
     return !trajectory.empty();
 }
 
@@ -157,6 +226,8 @@ void CaloMatchTool::Estimate3DTrajectory(const CaloHitList &refHitsU, const Calo
     }
 }
 
+//------------------------------------------------------------------------------------------------------------------------------------------
+
 void CaloMatchTool::SparsifyTrajectory(const CartesianPointVector &refPositions3D, const unsigned int nKeyPoints,
     CartesianPointVector &trajectoryTemplate, const CaloHitList &refHitsW) const
 {
@@ -175,8 +246,16 @@ void CaloMatchTool::SparsifyTrajectory(const CartesianPointVector &refPositions3
     };
 
     const float centroidW = getW(centroid);
-    const float axisX = eigenVectors[0].GetX();
-    const float axisW = getW(centroid + eigenVectors[0]) - centroidW;
+    float axisX = eigenVectors[0].GetX();
+    float axisW = getW(centroid + eigenVectors[0]) - centroidW;
+
+    // Fix the arbitrary PCA sign using the dominant component in the W-view projection.
+    const bool reverseAxis = (std::abs(axisW) >= std::abs(axisX)) ? (axisW < 0.f) : (axisX < 0.f);
+    if (reverseAxis)
+    {
+        axisX = -axisX;
+        axisW = -axisW;
+    }
 
     for (auto &[l, position3D] : projectedPoints)
         l = (position3D.GetX() - centroid.GetX()) * axisX + (getW(position3D) - centroidW) * axisW;
@@ -187,6 +266,8 @@ void CaloMatchTool::SparsifyTrajectory(const CartesianPointVector &refPositions3
             return a.first < b.first;
         });
 
+    if (false)
+    {
     for (const auto &[l, position3D] : projectedPoints)
     {
         PANDORA_MONITORING_API(AddMarkerToVisualization(this->GetPandora(), &position3D, "Pos: " + std::to_string(l), BLUE, 2));
@@ -197,9 +278,9 @@ void CaloMatchTool::SparsifyTrajectory(const CartesianPointVector &refPositions3
     PANDORA_MONITORING_API(AddLineToVisualization(this->GetPandora(), &start, &end, "Fit", BLACK, 3, 1));
 
     PANDORA_MONITORING_API(ViewEvent(this->GetPandora()));
+    }
 
     // Extract a spread of points along the ordered trajectory
-    // ATTN: Need to think about forward/backward directionality depending upon the flipping of clusters (for now, it's arbitrary)
     if (projectedPoints.size() > nKeyPoints && nKeyPoints >= 2)
     {
         const float tMin = projectedPoints.front().first;
@@ -239,12 +320,15 @@ void CaloMatchTool::SparsifyTrajectory(const CartesianPointVector &refPositions3
             trajectoryTemplate.emplace_back(position3D);
     }
 
+    if (false)
+    {
     for (const CartesianVector &position3D : trajectoryTemplate)
     {
         PANDORA_MONITORING_API(AddMarkerToVisualization(this->GetPandora(), &position3D, "Template", BLUE, 2));
     }
     PANDORA_MONITORING_API(VisualizeCaloHits(this->GetPandora(), &refHitsW, "2D Hits", RED));
     PANDORA_MONITORING_API(ViewEvent(this->GetPandora()));
+    }
 }
 
 //------------------------------------------------------------------------------------------------------------------------------------------
@@ -500,6 +584,8 @@ void CaloMatchTool::ProjectTrajectory(const CartesianPointVector &trajectoryTemp
     }
 
     // Visualise the projected boundaries of the complete 3D bins.
+    if (false)
+    {
     bool firstSegment(true);
 
     for (const auto &[index, pSegment] : trajectory)
@@ -516,6 +602,7 @@ void CaloMatchTool::ProjectTrajectory(const CartesianPointVector &trajectoryTemp
     }
 
     PANDORA_MONITORING_API(ViewEvent(this->GetPandora()));
+    }
 }
 
 //------------------------------------------------------------------------------------------------------------------------------------------
@@ -523,9 +610,9 @@ void CaloMatchTool::ProjectTrajectory(const CartesianPointVector &trajectoryTemp
 
 bool CaloMatchTool::CompareChargeProfiles(const Trajectory &trajectory, CaloMatchResult &result) const
 {
-    const unsigned int minBins = 2;
+    const unsigned int minBins = 4;
     const unsigned int nPermutations = 1000;
-    const float minCorrelation = 0.5f;
+    const float minCorrelation = 0.4f;
     const float maxPValue = 0.05f;
 
     DiscreteProbabilityVector::AllFloatInputData inputU, inputV, inputW;
