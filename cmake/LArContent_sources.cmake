@@ -38,6 +38,7 @@ set(LAR_CONTENT_SRCS
     larpandoracontent/LArCustomParticles/PcaShowerParticleBuildingAlgorithm.cc
     larpandoracontent/LArCustomParticles/TrackParticleBuildingAlgorithm.cc
     larpandoracontent/LArHelpers/LArCaloHitHelper.cc
+    larpandoracontent/LArHelpers/LArCaloMatchingHelper.cc
     larpandoracontent/LArHelpers/LArClusterHelper.cc
     larpandoracontent/LArHelpers/LArConnectionPathwayHelper.cc
     larpandoracontent/LArHelpers/LArDiscreteProbabilityHelper.cc
@@ -264,6 +265,7 @@ set(LAR_CONTENT_SRCS
     larpandoracontent/LArTwoDReco/LArCosmicRay/TrackMergeRefinementAlgorithm.cc
     larpandoracontent/LArTwoDReco/LArCosmicRay/TrackRefinementBaseAlgorithm.cc
     larpandoracontent/LArTwoDReco/StreamSelectionAlgorithm.cc
+    larpandoracontent/LArTwoDReco/ThirdViewTrackReclusteringAlgorithm.cc
     larpandoracontent/LArTwoDReco/TwoDParticleCreationAlgorithm.cc
     larpandoracontent/LArUtility/InteractionSelectionAlgorithm.cc
     larpandoracontent/LArUtility/KDTreeLinkerToolsT.cc

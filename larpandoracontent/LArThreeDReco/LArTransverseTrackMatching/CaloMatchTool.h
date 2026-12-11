@@ -10,6 +10,7 @@
 #ifndef CALO_MATCH_TOOL_H
 #define CALO_MATCH_TOOL_H 1
 
+#include "larpandoracontent/LArHelpers/LArCaloMatchingHelper.h"
 #include "larpandoracontent/LArObjects/LArPlaneContextObject.h"
 #include "larpandoracontent/LArThreeDReco/LArTransverseTrackMatching/ThreeViewTransverseTracksAlgorithm.h"
 
@@ -32,35 +33,8 @@ public:
     bool Run(ThreeViewTransverseTracksAlgorithm *const pAlgorithm, TensorType &overlapTensor);
 
 private:
-    typedef std::pair<float, float> ChargeDeposit;
-    typedef std::vector<ChargeDeposit> ChargeProfile;
-
-    struct TrajectorySegment
-    {
-        TrajectorySegment(const pandora::CartesianVector &start3D, const pandora::CartesianVector &end3D, const float pathLength3D) :
-            m_start3D(start3D),
-            m_end3D(end3D),
-            m_pathLength3D(pathLength3D)
-        {
-        }
-        pandora::CartesianVector m_start3D;
-        pandora::CartesianVector m_end3D;
-
-        float m_pathLength3D{0.f};
-
-        float m_chargeU{0.f};
-        float m_chargeV{0.f};
-        float m_chargeW{0.f};
-    };
-
-    typedef std::map<int, std::unique_ptr<TrajectorySegment>> Trajectory;
-
-    
-    struct CaloPairResult
-    {
-        float m_correlation{0.f};
-        float m_pValue{1.f};
-    };
+    typedef LArCaloMatchingHelper::Trajectory Trajectory;
+    typedef LArCaloMatchingHelper::CaloPairResult CaloPairResult;
 
     struct CaloMatchResult
     {
