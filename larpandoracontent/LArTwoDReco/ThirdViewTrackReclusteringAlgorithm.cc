@@ -39,6 +39,8 @@ void GetXRange(const CaloHitList &hits, float &minX, float &maxX)
 
 StatusCode ThirdViewTrackReclusteringAlgorithm::Run()
 {
+    PANDORA_MONITORING_API(SetEveDisplayParameters(this->GetPandora(), true, DETECTOR_VIEW_XZ, -1, 1, 1));
+
     // After one modification, discard all cluster pointers and pair results and start again.
     for (unsigned int iteration = 0; iteration < m_maxRepairs; ++iteration)
     {
@@ -75,10 +77,32 @@ StatusCode ThirdViewTrackReclusteringAlgorithm::Run()
         bool changed(false);
         for (const Repair &repair : repairs)
         {
-            if (std::any_of(repairs.begin(), repairs.end(), [&](const Repair &other) {
-                    return &other != &repair && this->Conflicts(repair, other);
-                }))
-                continue;
+			if (std::any_of(repairs.begin(), repairs.end(),	[&](const Repair &other) {
+					return &other != &repair &&	this->Conflicts(repair, other);
+				}))
+			{
+				std::cout << "[VETO] Repair conflicts with another proposed repair"
+						  << "\nRepair type: "
+						  << (repair.m_second ? "MERGE" : "SPLIT")
+						  << "\nTarget clusters: " << repair.m_first
+						  << ", " << repair.m_second
+						  << std::endl;
+
+				for (const Repair &other : repairs)
+				{
+					if (&other != &repair && this->Conflicts(repair, other))
+					{
+						std::cout << "Conflicting repair: "
+								  << (other.m_second ? "MERGE" : "SPLIT")
+								  << ", clusters " << other.m_first
+								  << ", " << other.m_second
+								  << std::endl;
+					}
+				}
+
+				continue;
+			}
+            std::cout << "[PASS] Repair survives conflict veto" << std::endl;
 
             if (!m_applyChanges || PandoraContentApi::GetSettings(*this)->ShouldDisplayAlgorithmInfo())
                 std::cout << "ThirdViewTrackReclustering: " << (repair.m_second ? "merge" : "split")
@@ -160,8 +184,6 @@ bool ThirdViewTrackReclusteringAlgorithm::BuildPair(
                   << "\n========================================"
                   << std::endl;
 
-        PANDORA_MONITORING_API(SetEveDisplayParameters(
-            this->GetPandora(), true, DETECTOR_VIEW_XZ, -1, 1, 1));
 
         PANDORA_MONITORING_API(VisualizeCaloHits(
             this->GetPandora(), &pair.m_firstHits,
@@ -318,21 +340,97 @@ bool ThirdViewTrackReclusteringAlgorithm::BuildPair(
 
         LArCaloMatchingHelper::Trajectory trajectory;
 
-        const unsigned int n1(LArCaloMatchingHelper::ProjectTrajectory(
+        LArCaloMatchingHelper::ProjectTrajectory(
             this->GetPandora(), pair.m_template, pair.m_firstHits,
-            m_binSize, trajectory, m_maxHitDistance));
+            m_binSize, trajectory, m_maxHitDistance);
 
-        const unsigned int n2(LArCaloMatchingHelper::ProjectTrajectory(
+        LArCaloMatchingHelper::ProjectTrajectory(
             this->GetPandora(), pair.m_template, pair.m_secondHits,
-            m_binSize, trajectory, m_maxHitDistance));
+            m_binSize, trajectory, m_maxHitDistance);
 
-        const float fraction1(static_cast<float>(n1) / pair.m_firstHits.size());
-        const float fraction2(static_cast<float>(n2) / pair.m_secondHits.size());
+		// Evaluate spatial compatibility only over the region in which the reference trajectory has been constructed.
+		const auto getMatchedFraction = [&](const CaloHitList &hits,
+										   const char *name)
+		{
+			const float minX(pair.m_template.front().GetX());
+			const float maxX(pair.m_template.back().GetX());
 
-        const bool passFraction1(check("View 1 matched hit fraction",
+			CaloHitList overlapHits;
+
+			for (const CaloHit *const pHit : hits)
+			{
+				const float x(pHit->GetPositionVector().GetX());
+
+				if (x >= minX && x <= maxX)
+					overlapHits.push_back(pHit);
+			}
+
+			if (overlapHits.empty())
+				return 0.f;
+
+			LArCaloMatchingHelper::Trajectory diagnosticTrajectory;
+
+			const unsigned int nMatched(
+				LArCaloMatchingHelper::ProjectTrajectory(
+					this->GetPandora(), pair.m_template, overlapHits,
+					m_binSize, diagnosticTrajectory, m_maxHitDistance));
+
+			std::cout << name
+					  << "\n  Hits within trajectory X range: "
+					  << overlapHits.size() << " / " << hits.size()
+					  << "\n  Associated hits within X range: "
+					  << nMatched << " / " << overlapHits.size()
+					  << std::endl;
+
+			return static_cast<float>(nMatched) / overlapHits.size();
+		};
+
+		const float fraction1(getMatchedFraction(
+			pair.m_firstHits, "Reference view 1"));
+
+		const float fraction2(getMatchedFraction(
+			pair.m_secondHits, "Reference view 2"));
+
+		const float templateMinX(pair.m_template.front().GetX());
+		const float templateMaxX(pair.m_template.back().GetX());
+
+		const auto reportEndpoints = [&](const CaloHitList &hits,
+										 const char *name)
+		{
+			unsigned int nOutside(0), nBeyondTolerance(0);
+
+			for (const CaloHit *const pHit : hits)
+			{
+				const float x(pHit->GetPositionVector().GetX());
+
+				if (x < templateMinX || x > templateMaxX)
+					++nOutside;
+
+				if (x < templateMinX - m_maxHitDistance ||
+					x > templateMaxX + m_maxHitDistance)
+					++nBeyondTolerance;
+			}
+
+			std::cout << name
+					  << "\n  Total hits: " << hits.size()
+					  << "\n  Hits outside trajectory X range: "
+					  << nOutside
+					  << "\n  Hits beyond endpoint tolerance: "
+					  << nBeyondTolerance
+					  << std::endl;
+		};
+
+		std::cout << "Actual trajectory X range: "
+				  << templateMinX << " to " << templateMaxX
+				  << std::endl;
+
+		reportEndpoints(pair.m_firstHits, "Reference view 1");
+		reportEndpoints(pair.m_secondHits, "Reference view 2");
+
+        const bool passFraction1(check("View 1 matched hit fraction within overlap",
             fraction1, m_minHitFraction));
 
-        const bool passFraction2(check("View 2 matched hit fraction",
+        const bool passFraction2(check("View 2 matched hit fraction within overlap",
             fraction2, m_minHitFraction));
 
         if (!passFraction1 || !passFraction2)
@@ -475,13 +573,31 @@ bool ThirdViewTrackReclusteringAlgorithm::PassesPair(const LArCaloMatchingHelper
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
-bool ThirdViewTrackReclusteringAlgorithm::IsCompatible(const Pair &pair, const CaloHitList &hits, const float minFraction) const
+bool ThirdViewTrackReclusteringAlgorithm::IsCompatible(
+    const Pair &pair, const CaloHitList &hits,
+    const float minFraction) const
 {
     if (hits.empty())
         return false;
+
     LArCaloMatchingHelper::Trajectory trajectory;
-    const unsigned int n(LArCaloMatchingHelper::ProjectTrajectory(this->GetPandora(), pair.m_template, hits, m_binSize, trajectory, m_maxHitDistance));
-    return n >= minFraction * hits.size();
+
+    const unsigned int n(
+        LArCaloMatchingHelper::ProjectTrajectory(
+            this->GetPandora(), pair.m_template, hits,
+            m_binSize, trajectory, m_maxHitDistance));
+
+    const bool pass(n >= minFraction * hits.size());
+
+    std::cout << (pass ? "[PASS]" : "[FAIL]")
+              << " Fragment matched hit fraction: "
+              << static_cast<float>(n) / hits.size()
+              << " (min: " << minFraction << ")"
+              << "\nAssociated hits: " << n
+              << " / " << hits.size()
+              << std::endl;
+
+    return pass;
 }
 
 //------------------------------------------------------------------------------------------------------------------------------------------
@@ -498,34 +614,163 @@ bool ThirdViewTrackReclusteringAlgorithm::HasCoverage(const Pair &pair, const Ca
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
-bool ThirdViewTrackReclusteringAlgorithm::PassesThirdView(const Pair &pair, const CaloHitList &hits) const
+
+bool ThirdViewTrackReclusteringAlgorithm::PassesThirdView(
+    const Pair &pair, const CaloHitList &hits) const
 {
-    if (hits.empty() || !this->HasCoverage(pair, hits))
+    const char *viewNames[] = {"U", "V", "W"};
+
+    const auto check = [](const std::string &name, const float value,
+                          const float threshold, const bool lowerBound = true)
+    {
+        const bool pass(lowerBound ? value >= threshold : value <= threshold);
+
+        std::cout << (pass ? "[PASS] " : "[FAIL] ")
+                  << name << ": " << value
+                  << (lowerBound ? " (min: " : " (max: ")
+                  << threshold << ")" << std::endl;
+
+        return pass;
+    };
+
+    std::cout << "\nEvaluating third-view hit population"
+              << "\nView: " << viewNames[pair.m_missingView]
+              << "\nNumber of hits: " << hits.size()
+              << "\nReference r: " << pair.m_caloResult.m_correlation
+              << "\nReference p: " << pair.m_caloResult.m_pValue
+              << std::endl;
+
+    if (hits.empty())
+    {
+        std::cout << "[FAIL] Empty hit population" << std::endl;
         return false;
+    }
+
+    // Geometrical coverage in X.
+    float minX, maxX;
+    GetXRange(hits, minX, maxX);
+
+    const float span(pair.m_maxX - pair.m_minX);
+
+    const float overlap(std::min(maxX, pair.m_maxX) -
+                        std::max(minX, pair.m_minX));
+
+    std::cout << "Reference X range: " << pair.m_minX
+              << " to " << pair.m_maxX
+              << "\nCandidate X range: " << minX
+              << " to " << maxX << std::endl;
+
+    check("X coverage fraction", overlap / span,
+        m_minThirdViewCoverage);
+
+    if (!this->HasCoverage(pair, hits))
+        return false;
+
+    // Construct the three charge profiles using the fixed
+    // two-view reference trajectory.
     LArCaloMatchingHelper::Trajectory trajectory;
-    LArCaloMatchingHelper::ProjectTrajectory(this->GetPandora(), pair.m_template, pair.m_firstHits, m_binSize, trajectory, m_maxHitDistance);
-    LArCaloMatchingHelper::ProjectTrajectory(this->GetPandora(), pair.m_template, pair.m_secondHits, m_binSize, trajectory, m_maxHitDistance);
-    const unsigned int n(LArCaloMatchingHelper::ProjectTrajectory(this->GetPandora(), pair.m_template, hits, m_binSize, trajectory, m_maxHitDistance));
+
+    LArCaloMatchingHelper::ProjectTrajectory(
+        this->GetPandora(), pair.m_template, pair.m_firstHits,
+        m_binSize, trajectory, m_maxHitDistance);
+
+    LArCaloMatchingHelper::ProjectTrajectory(
+        this->GetPandora(), pair.m_template, pair.m_secondHits,
+        m_binSize, trajectory, m_maxHitDistance);
+
+    const unsigned int n(LArCaloMatchingHelper::ProjectTrajectory(
+        this->GetPandora(), pair.m_template, hits,
+        m_binSize, trajectory, m_maxHitDistance));
+
+    std::cout << "Associated hits: " << n
+              << " / " << hits.size()
+              << "\nMaximum hit distance: " << m_maxHitDistance
+              << std::endl;
+
+    check("Third-view matched hit fraction",
+        static_cast<float>(n) / hits.size(), m_minHitFraction);
+
     if (n < m_minHitFraction * hits.size())
         return false;
 
-    // Require populated bins throughout the common reference support, not just overlapping endpoints.
+    // Examine the calorimetric coverage.
     unsigned int nReference(0), nCovered(0);
+
     for (const auto &[index, segment] : trajectory)
     {
-        if (LArCaloMatchingHelper::GetCharge(*segment, VIEWS[pair.m_firstView]) <= 0.f ||
-            LArCaloMatchingHelper::GetCharge(*segment, VIEWS[pair.m_secondView]) <= 0.f)
+        if (LArCaloMatchingHelper::GetCharge(
+                *segment, VIEWS[pair.m_firstView]) <= 0.f ||
+            LArCaloMatchingHelper::GetCharge(
+                *segment, VIEWS[pair.m_secondView]) <= 0.f)
             continue;
+
         ++nReference;
-        if (LArCaloMatchingHelper::GetCharge(*segment, VIEWS[pair.m_missingView]) > 0.f)
+
+        if (LArCaloMatchingHelper::GetCharge(
+                *segment, VIEWS[pair.m_missingView]) > 0.f)
             ++nCovered;
     }
 
-    LArCaloMatchingHelper::CaloPairResult result1, result2;
-    unsigned int nBins1(0), nBins2(0);
-    return nReference >= m_minBins && nCovered >= m_minThirdViewCoverage * nReference &&
-        this->PassesPair(trajectory, pair.m_firstView, pair.m_missingView, result1, nBins1) &&
-        this->PassesPair(trajectory, pair.m_secondView, pair.m_missingView, result2, nBins2);
+    const float coverage(nReference ?
+        static_cast<float>(nCovered) / nReference : 0.f);
+
+    check("Reference bins populated in both views",
+        nReference, m_minBins);
+
+    std::cout << "Third-view covered reference bins: "
+              << nCovered << " / " << nReference << std::endl;
+
+    check("Calorimetric coverage fraction",
+        coverage, m_minThirdViewCoverage);
+
+    if (nReference < m_minBins ||
+        nCovered < m_minThirdViewCoverage * nReference)
+        return false;
+
+    // Compare the third view with each reference view.
+    const auto compare = [&](const unsigned int referenceView)
+    {
+        LArCaloMatchingHelper::CaloPairResult result;
+        unsigned int nBins(0);
+
+        std::cout << "\nCalorimetric comparison: "
+                  << viewNames[referenceView]
+                  << viewNames[pair.m_missingView]
+                  << std::endl;
+
+        const bool valid(LArCaloMatchingHelper::ComparePair(
+            trajectory, VIEWS[referenceView],
+            VIEWS[pair.m_missingView],
+            result, nBins, m_nPermutations));
+
+        const bool passBins(check("Populated bins", nBins, m_minBins));
+
+        if (!valid)
+        {
+            std::cout << "[FAIL] Invalid calorimetric comparison"
+                      << std::endl;
+            return false;
+        }
+
+        const bool passR(check("Correlation",
+            result.m_correlation, m_minCorrelation));
+
+        const bool passP(check("P-value",
+            result.m_pValue, m_maxPValue, false));
+
+        return passBins && passR && passP;
+    };
+
+    const bool pass1(compare(pair.m_firstView));
+    const bool pass2(compare(pair.m_secondView));
+
+    const bool pass(pass1 && pass2);
+
+    std::cout << "\nThird-view decision: "
+              << (pass ? "ACCEPTED" : "REJECTED")
+              << std::endl;
+
+    return pass;
 }
 
 //------------------------------------------------------------------------------------------------------------------------------------------
@@ -543,19 +788,95 @@ bool ThirdViewTrackReclusteringAlgorithm::IsUnambiguous(const Pair &pair, const 
 
 //------------------------------------------------------------------------------------------------------------------------------------------
 
-void ThirdViewTrackReclusteringAlgorithm::FindRepairs(const ViewClusters &clusters, const std::vector<Pair> &pairs,
+
+void ThirdViewTrackReclusteringAlgorithm::FindRepairs(
+    const ViewClusters &clusters, const std::vector<Pair> &pairs,
     std::vector<Repair> &repairs) const
 {
+    const char *viewNames[] = {"U", "V", "W"};
+
     for (const Pair &pair : pairs)
     {
-        if (!this->IsUnambiguous(pair, pairs))
-            continue;
+        std::cout << "\n========================================"
+                  << "\nFIND REPAIRS: "
+                  << viewNames[pair.m_firstView]
+                  << viewNames[pair.m_secondView]
+                  << "\nReference clusters: " << pair.m_first
+                  << ", " << pair.m_second
+                  << "\nReference correlation: "
+                  << pair.m_caloResult.m_correlation
+                  << "\nInvestigating view "
+                  << viewNames[pair.m_missingView]
+                  << "\n========================================"
+                  << std::endl;
 
-        // Do not modify a cluster participating in any other accepted pair, even if that pair is ambiguous.
-        const auto isProtected = [&](const Cluster *const pCluster) {
-            return std::any_of(pairs.begin(), pairs.end(), [&](const Pair &other) {
-                return other.m_first == pCluster || other.m_second == pCluster;
-            });
+        // Common display function for all third-view hypotheses.
+        const auto display = [&](const CaloHitList &trackHits,
+                                 const CaloHitList *pResidualHits = nullptr)
+        {
+            PANDORA_MONITORING_API(VisualizeCaloHits(
+                this->GetPandora(), &pair.m_firstHits,
+                "Reference 1", RED));
+
+            PANDORA_MONITORING_API(VisualizeCaloHits(
+                this->GetPandora(), &pair.m_secondHits,
+                "Reference 2", GREEN));
+
+            if (!trackHits.empty())
+            {
+                PANDORA_MONITORING_API(VisualizeCaloHits(
+                    this->GetPandora(), &trackHits,
+                    "Third view", BLUE));
+            }
+
+            if (pResidualHits && !pResidualHits->empty())
+            {
+                PANDORA_MONITORING_API(VisualizeCaloHits(
+                    this->GetPandora(), pResidualHits,
+                    "Residual hits", MAGENTA));
+            }
+
+            PANDORA_MONITORING_API(ViewEvent(this->GetPandora()));
+        };
+
+        if (!this->IsUnambiguous(pair, pairs))
+        {
+            std::cout << "[FAIL] Reference pair is ambiguous"
+                      << std::endl;
+
+            for (const Pair &other : pairs)
+            {
+                if (&other != &pair &&
+                    pair.m_firstView == other.m_firstView &&
+                    pair.m_secondView == other.m_secondView &&
+                    (pair.m_first == other.m_first ||
+                     pair.m_second == other.m_second))
+                {
+                    std::cout << "Competing pair: "
+                              << other.m_first << ", "
+                              << other.m_second
+                              << ", r = "
+                              << other.m_caloResult.m_correlation
+                              << std::endl;
+                }
+            }
+
+            display(CaloHitList());
+            continue;
+        }
+
+        std::cout << "[PASS] Reference pair is unambiguous"
+                  << std::endl;
+
+        // Protect clusters participating in other accepted pairs.
+        const auto isProtected = [&](const Cluster *const pCluster)
+        {
+            return std::any_of(pairs.begin(), pairs.end(),
+                [&](const Pair &other)
+                {
+                    return other.m_first == pCluster ||
+                           other.m_second == pCluster;
+                });
         };
 
         struct Fragment
@@ -564,94 +885,307 @@ void ThirdViewTrackReclusteringAlgorithm::FindRepairs(const ViewClusters &cluste
             CaloHitList m_hits;
             float m_minX, m_maxX;
         };
+
         std::vector<Fragment> fragments;
         std::vector<Repair> localRepairs;
         bool intactMatch(false);
 
-        for (const Cluster *const pCluster : clusters[pair.m_missingView])
+        unsigned int candidateIndex(0);
+
+        for (const Cluster *const pCluster :
+            clusters[pair.m_missingView])
         {
             CaloHitList hits;
             LArClusterHelper::GetAllHits(pCluster, hits);
 
-			PANDORA_MONITORING_API(SetEveDisplayParameters(this->GetPandora(), true, DETECTOR_VIEW_XZ, -1, 1, 1));
+            std::cout << "\n----------------------------------------"
+                      << "\nThird-view candidate " << ++candidateIndex
+                      << "\nCluster: " << pCluster
+                      << "\nHits: " << hits.size()
+                      << "\nTesting intact cluster"
+                      << std::endl;
 
-			PANDORA_MONITORING_API(VisualizeCaloHits(this->GetPandora(), &pair.m_firstHits, "Reference view 1", RED));
-			PANDORA_MONITORING_API(VisualizeCaloHits(this->GetPandora(), &pair.m_secondHits, "Reference view 2", GREEN));
-			PANDORA_MONITORING_API(VisualizeCaloHits(this->GetPandora(), &hits, "Candidate third view", BLUE));
+            const bool intact(this->PassesThirdView(pair, hits));
 
-			PANDORA_MONITORING_API(ViewEvent(this->GetPandora()));
+            std::cout << (intact ? "[PASS]" : "[FAIL]")
+                      << " Intact third-view cluster"
+                      << std::endl;
 
-            if (this->PassesThirdView(pair, hits))
+            display(hits);
+
+            if (intact)
             {
+                std::cout << "DECISION: Existing cluster is satisfactory."
+                          << "\nNo repair required for this pair."
+                          << std::endl;
+
                 intactMatch = true;
                 break;
             }
+
             if (isProtected(pCluster))
             {
+                std::cout << "[VETO] Cluster participates in another "
+                          << "accepted two-view pair"
+                          << std::endl;
+
+                for (const Pair &other : pairs)
+                {
+                    if (other.m_first == pCluster ||
+                        other.m_second == pCluster)
+                    {
+                        std::cout << "Protected by "
+                                  << viewNames[other.m_firstView]
+                                  << viewNames[other.m_secondView]
+                                  << " pair, clusters "
+                                  << other.m_first << ", "
+                                  << other.m_second
+                                  << ", r = "
+                                  << other.m_caloResult.m_correlation
+                                  << std::endl;
+                    }
+                }
+
                 continue;
             }
+
+            std::cout << "[PASS] Candidate is not protected"
+                      << std::endl;
 
             float minX, maxX;
             GetXRange(hits, minX, maxX);
 
-            // Only split one well-separated end beyond the reference x interval.
-            const bool lowTail(pair.m_minX - minX >= m_minTailExtent);
-            const bool highTail(maxX - pair.m_maxX >= m_minTailExtent);
+            // ----------------------------------------
+            // Investigate a possible split.
+            // ----------------------------------------
+
+            const float lowExtent(pair.m_minX - minX);
+            const float highExtent(maxX - pair.m_maxX);
+
+            const bool lowTail(lowExtent >= m_minTailExtent);
+            const bool highTail(highExtent >= m_minTailExtent);
+
+            std::cout << "\nSPLIT INVESTIGATION"
+                      << "\nLow-X excess extent: " << lowExtent
+                      << "\nHigh-X excess extent: " << highExtent
+                      << "\nMinimum tail extent: " << m_minTailExtent
+                      << "\nLow tail: " << lowTail
+                      << "\nHigh tail: " << highTail
+                      << std::endl;
+
             if (lowTail != highTail)
             {
                 Repair repair;
                 repair.m_first = pCluster;
                 repair.m_pair = &pair;
-                const float boundary(lowTail ? pair.m_minX : pair.m_maxX);
+
+                const float boundary(lowTail ?
+                    pair.m_minX : pair.m_maxX);
+
+                std::cout << "[PASS] Single-ended overshoot"
+                          << "\nProposed split at X = " << boundary
+                          << std::endl;
+
                 for (const CaloHit *const pHit : hits)
                 {
                     const float x(pHit->GetPositionVector().GetX());
-                    ((lowTail ? x < boundary : x > boundary) ? repair.m_residualHits : repair.m_trackHits).push_back(pHit);
+
+                    ((lowTail ? x < boundary : x > boundary) ?
+                        repair.m_residualHits :
+                        repair.m_trackHits).push_back(pHit);
                 }
 
-                // Ensure both fragments contain ordinary (non-isolated) hits before opening a fragmentation transaction.
-                const CaloHitList &isolated(pCluster->GetIsolatedCaloHitList());
-                const auto countOrdinary = [&](const CaloHitList &list) {
-                    return std::count_if(list.begin(), list.end(), [&](const CaloHit *const pHit) {
-                        return std::find(isolated.begin(), isolated.end(), pHit) == isolated.end();
-                    });
+                const CaloHitList &isolated(
+                    pCluster->GetIsolatedCaloHitList());
+
+                const auto countOrdinary = [&](const CaloHitList &list)
+                {
+                    return std::count_if(list.begin(), list.end(),
+                        [&](const CaloHit *const pHit)
+                        {
+                            return std::find(
+                                isolated.begin(), isolated.end(), pHit)
+                                == isolated.end();
+                        });
                 };
-                if (countOrdinary(repair.m_residualHits) >= m_minFragmentHits && countOrdinary(repair.m_trackHits) >= m_minClusterHits &&
-                    this->PassesThirdView(pair, repair.m_trackHits))
+
+                const auto nTrack(countOrdinary(repair.m_trackHits));
+                const auto nResidual(countOrdinary(repair.m_residualHits));
+
+                const bool passTrack(nTrack >= m_minClusterHits);
+                const bool passResidual(nResidual >= m_minFragmentHits);
+
+                std::cout << (passTrack ? "[PASS]" : "[FAIL]")
+                          << " Ordinary track hits: " << nTrack
+                          << " (min: " << m_minClusterHits << ")"
+                          << "\n" << (passResidual ? "[PASS]" : "[FAIL]")
+                          << " Ordinary residual hits: " << nResidual
+                          << " (min: " << m_minFragmentHits << ")"
+                          << std::endl;
+
+                const bool passSplit(passTrack && passResidual &&
+                    this->PassesThirdView(pair, repair.m_trackHits));
+
+                std::cout << (passSplit ? "[PASS]" : "[FAIL]")
+                          << " Proposed split" << std::endl;
+
+                display(repair.m_trackHits, &repair.m_residualHits);
+
+                if (passSplit)
                     localRepairs.push_back(std::move(repair));
             }
+            else
+            {
+                std::cout << "[FAIL] Single-ended overshoot: "
+                          << (lowTail ? "both ends extend beyond reference" :
+                                       "neither end extends sufficiently")
+                          << std::endl;
+            }
 
-            // Whole-cluster merge candidates must be spatially compatible and contained in the common span.
-            if (minX >= pair.m_minX - m_maxHitDistance && maxX <= pair.m_maxX + m_maxHitDistance &&
-                this->IsCompatible(pair, hits, m_minHitFraction) && !this->HasCoverage(pair, hits))
-                fragments.push_back({pCluster, std::move(hits), minX, maxX});
+            // ----------------------------------------
+            // Investigate a possible merge fragment.
+            // ----------------------------------------
+
+            const bool contained(
+                minX >= pair.m_minX - m_maxHitDistance &&
+                maxX <= pair.m_maxX + m_maxHitDistance);
+
+            std::cout << "\nMERGE FRAGMENT INVESTIGATION"
+                      << "\nCandidate X range: " << minX
+                      << " to " << maxX
+                      << "\nAllowed X range: "
+                      << pair.m_minX - m_maxHitDistance
+                      << " to "
+                      << pair.m_maxX + m_maxHitDistance
+                      << "\n" << (contained ? "[PASS]" : "[FAIL]")
+                      << " Fragment containment"
+                      << std::endl;
+
+            if (contained)
+            {
+                const bool compatible(
+                    this->IsCompatible(pair, hits, m_minHitFraction));
+
+                std::cout << (compatible ? "[PASS]" : "[FAIL]")
+                          << " Fragment spatial compatibility"
+                          << std::endl;
+
+                if (compatible)
+                {
+                    const bool incomplete(
+                        !this->HasCoverage(pair, hits));
+
+                    std::cout << (incomplete ? "[PASS]" : "[FAIL]")
+                              << " Incomplete longitudinal coverage"
+                              << std::endl;
+
+                    if (incomplete)
+                    {
+                        std::cout << "[PASS] Retaining merge fragment"
+                                  << std::endl;
+
+                        fragments.push_back(
+                            {pCluster, std::move(hits), minX, maxX});
+                    }
+                }
+            }
         }
 
         if (intactMatch)
             continue;
+
+        // ----------------------------------------
+        // Consider combinations of merge fragments.
+        // ----------------------------------------
+
+        std::cout << "\nMERGE COMBINATION INVESTIGATION"
+                  << "\nNumber of eligible fragments: "
+                  << fragments.size()
+                  << std::endl;
 
         for (size_t i = 0; i < fragments.size(); ++i)
         {
             for (size_t j = i + 1; j < fragments.size(); ++j)
             {
                 const Fragment &a(fragments[i]), &b(fragments[j]);
-                const float gap(std::max(a.m_minX, b.m_minX) - std::min(a.m_maxX, b.m_maxX));
-                if (gap < 0.f || gap > m_maxMergeGap)
+
+                const float gap(
+                    std::max(a.m_minX, b.m_minX) -
+                    std::min(a.m_maxX, b.m_maxX));
+
+                const bool passGap(gap >= 0.f &&
+                                   gap <= m_maxMergeGap);
+
+                std::cout << "\nConsidering merge: "
+                          << a.m_cluster << ", " << b.m_cluster
+                          << "\n" << (passGap ? "[PASS]" : "[FAIL]")
+                          << " Fragment gap: " << gap
+                          << " (allowed: 0 to "
+                          << m_maxMergeGap << ")"
+                          << std::endl;
+
+                if (!passGap)
                     continue;
+
                 Repair repair;
                 repair.m_first = a.m_cluster;
                 repair.m_second = b.m_cluster;
                 repair.m_pair = &pair;
+
                 repair.m_trackHits = a.m_hits;
-                repair.m_trackHits.insert(repair.m_trackHits.end(), b.m_hits.begin(), b.m_hits.end());
-                if (repair.m_trackHits.size() >= m_minClusterHits && this->PassesThirdView(pair, repair.m_trackHits))
+
+                repair.m_trackHits.insert(
+                    repair.m_trackHits.end(),
+                    b.m_hits.begin(), b.m_hits.end());
+
+                const bool passHits(
+                    repair.m_trackHits.size() >= m_minClusterHits);
+
+                std::cout << (passHits ? "[PASS]" : "[FAIL]")
+                          << " Combined hit count: "
+                          << repair.m_trackHits.size()
+                          << " (min: " << m_minClusterHits << ")"
+                          << std::endl;
+
+                const bool passMerge(passHits &&
+                    this->PassesThirdView(pair, repair.m_trackHits));
+
+                std::cout << (passMerge ? "[PASS]" : "[FAIL]")
+                          << " Proposed merge" << std::endl;
+
+                display(repair.m_trackHits);
+
+                if (passMerge)
                     localRepairs.push_back(std::move(repair));
             }
         }
 
-        // More than one credible correction for the same pair is an ambiguity.
+        // ----------------------------------------
+        // Final decision for this reference pair.
+        // ----------------------------------------
+
+        std::cout << "\nNumber of credible repairs: "
+                  << localRepairs.size() << std::endl;
+
         if (localRepairs.size() == 1)
+        {
+            std::cout << "[PASS] Unique repair identified: "
+                      << (localRepairs.front().m_second ?
+                          "MERGE" : "SPLIT")
+                      << std::endl;
+
             repairs.push_back(std::move(localRepairs.front()));
+        }
+        else if (localRepairs.empty())
+        {
+            std::cout << "[FAIL] No satisfactory repair found"
+                      << std::endl;
+        }
+        else
+        {
+            std::cout << "[VETO] Multiple competing repairs"
+                      << std::endl;
+        }
     }
 }
 
